@@ -1,0 +1,16 @@
+# Build artifacts
+BatteryAlert/battery_alert
+*.o
+*.dSYM/
+
+# macOS
+.DS_Store
+*.swp
+
+# Node (landing)
+landing/node_modules/
+landing/.next/
+landing/out/
+
+# Config
+.env
