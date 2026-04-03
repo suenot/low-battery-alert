@@ -29,6 +29,67 @@ func isOnBattery() -> Bool {
     return false
 }
 
+func isCharging() -> Bool {
+    let snapshot = IOPSCopyPowerSourcesInfo().takeRetainedValue()
+    let sources = IOPSCopyPowerSourcesList(snapshot).takeRetainedValue() as [CFTypeRef]
+    for source in sources {
+        if let info = IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue() as? [String: Any] {
+            if let charging = info[kIOPSIsChargingKey] as? Bool {
+                return charging
+            }
+        }
+    }
+    return false
+}
+
+// MARK: - Energy Mode
+
+enum EnergyMode: Int {
+    case automatic = 0
+    case lowPower = 1
+    case highPower = 2
+
+    var title: String {
+        switch self {
+        case .automatic: return "Automatic"
+        case .lowPower: return "Low Power"
+        case .highPower: return "High Power"
+        }
+    }
+}
+
+func runShell(_ command: String) -> String {
+    let process = Process()
+    let pipe = Pipe()
+    process.launchPath = "/bin/zsh"
+    process.arguments = ["-c", command]
+    process.standardOutput = pipe
+    process.standardError = pipe
+    process.launch()
+    process.waitUntilExit()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+}
+
+func getCurrentEnergyMode() -> EnergyMode {
+    let output = runShell("pmset -g | grep lowpowermode")
+    if output.contains("1") { return .lowPower }
+    let output2 = runShell("pmset -g | grep highpowermode")
+    if output2.contains("1") { return .highPower }
+    return .automatic
+}
+
+func setEnergyMode(_ mode: EnergyMode) {
+    switch mode {
+    case .automatic:
+        _ = runShell("sudo pmset -a lowpowermode 0 highpowermode 0")
+    case .lowPower:
+        _ = runShell("sudo pmset -a lowpowermode 1 highpowermode 0")
+    case .highPower:
+        _ = runShell("sudo pmset -a lowpowermode 0 highpowermode 1")
+    }
+}
+
 // MARK: - Config
 
 let defaultThreshold = 1
@@ -39,6 +100,7 @@ struct AppConfig {
     var threshold: Int
     var checkInterval: TimeInterval
     var cooldown: TimeInterval
+    var alertStyle: Int
 }
 
 func configPaths() -> [String] {
@@ -52,6 +114,7 @@ func loadConfig() -> AppConfig {
     var threshold = defaultThreshold
     var checkInterval = defaultCheckInterval
     var cooldown = defaultCooldown
+    var alertStyle = 0
 
     for path in configPaths() {
         if let content = try? String(contentsOfFile: path, encoding: .utf8) {
@@ -69,11 +132,35 @@ func loadConfig() -> AppConfig {
                     let val = trimmed.replacingOccurrences(of: "COOLDOWN=", with: "")
                     if let num = Double(val) { cooldown = num }
                 }
+                if trimmed.hasPrefix("ALERT_STYLE=") {
+                    let val = trimmed.replacingOccurrences(of: "ALERT_STYLE=", with: "")
+                    if let num = Int(val) { alertStyle = num }
+                }
             }
         }
     }
-    return AppConfig(threshold: threshold, checkInterval: checkInterval, cooldown: cooldown)
+    return AppConfig(threshold: threshold, checkInterval: checkInterval, cooldown: cooldown, alertStyle: alertStyle)
 }
+
+// MARK: - Alert Styles
+
+enum AlertStyle: Int, CaseIterable {
+    case classic = 0      // Red fullscreen
+    case dark = 1         // Dark with glow
+    case minimal = 2      // Small floating card
+    case terminal = 3     // Matrix/hacker style
+
+    var title: String {
+        switch self {
+        case .classic: return "Classic Red"
+        case .dark: return "Dark"
+        case .minimal: return "Minimal"
+        case .terminal: return "Terminal"
+        }
+    }
+}
+
+var currentAlertStyle: AlertStyle = .classic
 
 // MARK: - Alert Window
 
@@ -83,50 +170,126 @@ class AlertWindowController {
     func showAlert(batteryLevel: Int) {
         guard window == nil else { return }
 
+        switch currentAlertStyle {
+        case .classic: showClassic(batteryLevel: batteryLevel)
+        case .dark: showDark(batteryLevel: batteryLevel)
+        case .minimal: showMinimal(batteryLevel: batteryLevel)
+        case .terminal: showTerminal(batteryLevel: batteryLevel)
+        }
+    }
+
+    func makeLabel(_ text: String, frame: NSRect, fontSize: CGFloat, color: NSColor, bold: Bool = false, mono: Bool = false) -> NSTextField {
+        let label = NSTextField(frame: frame)
+        label.stringValue = text
+        if mono {
+            label.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: bold ? .bold : .regular)
+        } else {
+            label.font = bold ? NSFont.boldSystemFont(ofSize: fontSize) : NSFont.systemFont(ofSize: fontSize)
+        }
+        label.alignment = .center
+        label.isBezeled = false
+        label.drawsBackground = false
+        label.isEditable = false
+        label.isSelectable = false
+        label.textColor = color
+        return label
+    }
+
+    func makeFullscreenWindow() -> (NSWindow, NSRect) {
         let screen = NSScreen.main ?? NSScreen.screens[0]
         let frame = screen.frame
-
-        let win = NSWindow(
-            contentRect: frame,
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
+        let win = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         win.level = .screenSaver
-        win.backgroundColor = NSColor(red: 0.8, green: 0.0, blue: 0.0, alpha: 0.95)
         win.isOpaque = false
         win.hasShadow = false
         win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        return (win, frame)
+    }
 
-        let contentView = NSView(frame: frame)
+    // --- Classic Red ---
+    func showClassic(batteryLevel: Int) {
+        let (win, frame) = makeFullscreenWindow()
+        win.backgroundColor = NSColor(red: 0.8, green: 0.0, blue: 0.0, alpha: 0.95)
+        let v = NSView(frame: frame)
 
-        func makeLabel(_ text: String, y: CGFloat, height: CGFloat, fontSize: CGFloat, color: NSColor, bold: Bool = false) -> NSTextField {
-            let label = NSTextField(frame: NSRect(x: 40, y: frame.height * y, width: frame.width - 80, height: frame.height * height))
-            label.stringValue = text
-            label.font = bold ? NSFont.boldSystemFont(ofSize: fontSize) : NSFont.systemFont(ofSize: fontSize)
-            label.alignment = .center
-            label.isBezeled = false
-            label.drawsBackground = false
-            label.isEditable = false
-            label.isSelectable = false
-            label.textColor = color
-            return label
-        }
+        v.addSubview(makeLabel("\u{26A0}\u{FE0F}", frame: NSRect(x: 0, y: frame.height * 0.55, width: frame.width, height: frame.height * 0.25), fontSize: 150, color: .white))
+        v.addSubview(makeLabel("LOW BATTERY!", frame: NSRect(x: 40, y: frame.height * 0.40, width: frame.width - 80, height: frame.height * 0.18), fontSize: 96, color: .white, bold: true))
+        v.addSubview(makeLabel("Battery: \(batteryLevel)%", frame: NSRect(x: 40, y: frame.height * 0.30, width: frame.width - 80, height: frame.height * 0.10), fontSize: 64, color: NSColor(white: 1.0, alpha: 0.9)))
+        v.addSubview(makeLabel("PLUG IN THE CHARGER NOW!", frame: NSRect(x: 40, y: frame.height * 0.18, width: frame.width - 80, height: frame.height * 0.10), fontSize: 48, color: .yellow, bold: true))
+        v.addSubview(makeLabel("Press any key or click to dismiss", frame: NSRect(x: 40, y: frame.height * 0.08, width: frame.width - 80, height: frame.height * 0.06), fontSize: 24, color: NSColor(white: 1.0, alpha: 0.6)))
 
-        // Warning icon
-        let icon = makeLabel("\u{26A0}\u{FE0F}", y: 0.55, height: 0.25, fontSize: 150, color: .white)
-        icon.frame = NSRect(x: 0, y: frame.height * 0.55, width: frame.width, height: frame.height * 0.25)
-        contentView.addSubview(icon)
-
-        contentView.addSubview(makeLabel("LOW BATTERY!", y: 0.40, height: 0.18, fontSize: 96, color: .white, bold: true))
-        contentView.addSubview(makeLabel("Battery: \(batteryLevel)%", y: 0.30, height: 0.10, fontSize: 64, color: NSColor(white: 1.0, alpha: 0.9)))
-        contentView.addSubview(makeLabel("PLUG IN THE CHARGER NOW!", y: 0.18, height: 0.10, fontSize: 48, color: .yellow, bold: true))
-        contentView.addSubview(makeLabel("Press any key or click to dismiss", y: 0.08, height: 0.06, fontSize: 24, color: NSColor(white: 1.0, alpha: 0.6)))
-
-        win.contentView = contentView
+        win.contentView = v
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        self.window = win
+    }
 
+    // --- Dark with glow ---
+    func showDark(batteryLevel: Int) {
+        let (win, frame) = makeFullscreenWindow()
+        win.backgroundColor = NSColor(white: 0.05, alpha: 0.95)
+        let v = NSView(frame: frame)
+
+        v.addSubview(makeLabel("\u{1F50B}", frame: NSRect(x: 0, y: frame.height * 0.55, width: frame.width, height: frame.height * 0.25), fontSize: 120, color: .white))
+        v.addSubview(makeLabel("Low Battery", frame: NSRect(x: 40, y: frame.height * 0.42, width: frame.width - 80, height: frame.height * 0.14), fontSize: 80, color: NSColor.systemRed, bold: true))
+        v.addSubview(makeLabel("\(batteryLevel)%", frame: NSRect(x: 40, y: frame.height * 0.30, width: frame.width - 80, height: frame.height * 0.12), fontSize: 120, color: NSColor(red: 1.0, green: 0.3, blue: 0.2, alpha: 1.0), bold: true))
+        v.addSubview(makeLabel("Connect your charger", frame: NSRect(x: 40, y: frame.height * 0.20, width: frame.width - 80, height: frame.height * 0.08), fontSize: 36, color: NSColor(white: 0.7, alpha: 1.0)))
+        v.addSubview(makeLabel("Press any key or click to dismiss", frame: NSRect(x: 40, y: frame.height * 0.08, width: frame.width - 80, height: frame.height * 0.06), fontSize: 20, color: NSColor(white: 0.4, alpha: 1.0)))
+
+        win.contentView = v
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        self.window = win
+    }
+
+    // --- Minimal floating card ---
+    func showMinimal(batteryLevel: Int) {
+        let screen = NSScreen.main ?? NSScreen.screens[0]
+        let cardW: CGFloat = 400
+        let cardH: CGFloat = 200
+        let x = (screen.frame.width - cardW) / 2
+        let y = screen.frame.height - cardH - 80
+
+        let win = NSWindow(contentRect: NSRect(x: x, y: y, width: cardW, height: cardH), styleMask: [.borderless], backing: .buffered, defer: false)
+        win.level = .floating
+        win.isOpaque = false
+        win.hasShadow = true
+        win.backgroundColor = .clear
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: cardW, height: cardH))
+        v.wantsLayer = true
+        v.layer?.backgroundColor = NSColor(white: 0.15, alpha: 0.95).cgColor
+        v.layer?.cornerRadius = 20
+
+        v.addSubview(makeLabel("\u{26A0}\u{FE0F} \(batteryLevel)%", frame: NSRect(x: 20, y: 110, width: cardW - 40, height: 60), fontSize: 48, color: .white, bold: true))
+        v.addSubview(makeLabel("Battery is low. Plug in your charger.", frame: NSRect(x: 20, y: 60, width: cardW - 40, height: 40), fontSize: 18, color: NSColor(white: 0.8, alpha: 1.0)))
+        v.addSubview(makeLabel("Click to dismiss", frame: NSRect(x: 20, y: 20, width: cardW - 40, height: 30), fontSize: 14, color: NSColor(white: 0.5, alpha: 1.0)))
+
+        win.contentView = v
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        self.window = win
+    }
+
+    // --- Terminal / hacker style ---
+    func showTerminal(batteryLevel: Int) {
+        let (win, frame) = makeFullscreenWindow()
+        win.backgroundColor = NSColor(white: 0.0, alpha: 0.95)
+        let v = NSView(frame: frame)
+
+        let green = NSColor(red: 0.0, green: 1.0, blue: 0.0, alpha: 1.0)
+        let dimGreen = NSColor(red: 0.0, green: 0.7, blue: 0.0, alpha: 0.7)
+
+        v.addSubview(makeLabel("$ battery --status", frame: NSRect(x: 40, y: frame.height * 0.60, width: frame.width - 80, height: frame.height * 0.08), fontSize: 36, color: dimGreen, mono: true))
+        v.addSubview(makeLabel("CRITICAL: Battery at \(batteryLevel)%", frame: NSRect(x: 40, y: frame.height * 0.50, width: frame.width - 80, height: frame.height * 0.08), fontSize: 48, color: NSColor.systemRed, bold: true, mono: true))
+        v.addSubview(makeLabel("[ERROR] Power source depleted", frame: NSRect(x: 40, y: frame.height * 0.42, width: frame.width - 80, height: frame.height * 0.06), fontSize: 28, color: NSColor(red: 1.0, green: 0.3, blue: 0.3, alpha: 1.0), mono: true))
+        v.addSubview(makeLabel("$ sudo plug-in --charger --now", frame: NSRect(x: 40, y: frame.height * 0.32, width: frame.width - 80, height: frame.height * 0.06), fontSize: 32, color: green, mono: true))
+        v.addSubview(makeLabel("// press any key to continue_", frame: NSRect(x: 40, y: frame.height * 0.08, width: frame.width - 80, height: frame.height * 0.06), fontSize: 20, color: dimGreen, mono: true))
+
+        win.contentView = v
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
         self.window = win
     }
 
@@ -138,7 +301,7 @@ class AlertWindowController {
 
 // MARK: - Custom Icon
 
-func makeMenuBarIcon(batteryLevel: Int? = nil) -> NSImage {
+func makeMenuBarIcon(batteryLevel: Int? = nil, charging: Bool = false, lowPowerMode: Bool = false) -> NSImage {
     let size = NSSize(width: 22, height: 16)
     let image = NSImage(size: size, flipped: false) { rect in
         NSGraphicsContext.current?.cgContext.setLineWidth(1.2)
@@ -162,7 +325,9 @@ func makeMenuBarIcon(batteryLevel: Int? = nil) -> NSImage {
             let fillWidth = max(1.5, maxFillWidth * CGFloat(level) / 100.0)
             let fillRect = NSRect(x: 2.8, y: 4.8, width: fillWidth, height: 6.4)
             let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: 1.2, yRadius: 1.2)
-            if level <= 10 {
+            if lowPowerMode {
+                NSColor.systemYellow.setFill()
+            } else if level <= 10 {
                 NSColor.systemRed.setFill()
             } else if level <= 25 {
                 NSColor.systemOrange.setFill()
@@ -172,10 +337,23 @@ func makeMenuBarIcon(batteryLevel: Int? = nil) -> NSImage {
             fillPath.fill()
         }
 
-        // Exclamation mark for low battery
-        if let level = batteryLevel, level <= 10 {
+        // Charging bolt
+        if charging {
+            let bolt = NSBezierPath()
+            bolt.move(to: NSPoint(x: 10.5, y: 13))
+            bolt.line(to: NSPoint(x: 7.5, y: 8.5))
+            bolt.line(to: NSPoint(x: 9.5, y: 8.5))
+            bolt.line(to: NSPoint(x: 8.5, y: 3))
+            bolt.line(to: NSPoint(x: 11.5, y: 7.5))
+            bolt.line(to: NSPoint(x: 9.5, y: 7.5))
+            bolt.close()
+            NSColor.white.setFill()
+            bolt.fill()
+        }
+
+        // Exclamation mark for low battery (only when not charging)
+        if !charging, let level = batteryLevel, level <= 10 {
             let exX: CGFloat = 9.5
-            // Exclamation line
             let linePath = NSBezierPath()
             linePath.move(to: NSPoint(x: exX, y: 12))
             linePath.line(to: NSPoint(x: exX, y: 7.5))
@@ -183,7 +361,6 @@ func makeMenuBarIcon(batteryLevel: Int? = nil) -> NSImage {
             linePath.lineCapStyle = .round
             NSColor.white.setStroke()
             linePath.stroke()
-            // Exclamation dot
             let dotRect = NSRect(x: exX - 0.9, y: 4.5, width: 1.8, height: 1.8)
             NSColor.white.setFill()
             NSBezierPath(ovalIn: dotRect).fill()
@@ -191,7 +368,8 @@ func makeMenuBarIcon(batteryLevel: Int? = nil) -> NSImage {
 
         return true
     }
-    image.isTemplate = (batteryLevel == nil || batteryLevel! > 10)
+    let isColored = lowPowerMode || charging || (batteryLevel != nil && batteryLevel! <= 10)
+    image.isTemplate = !isColored
     return image
 }
 
@@ -207,12 +385,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var cooldown: TimeInterval = 300
     var thresholdMenu: NSMenu!
     var intervalMenu: NSMenu!
+    var energyModeItems: [NSMenuItem] = []
+    var alertStyleMenu: NSMenu!
+    var batteryTitleItem: NSMenuItem!
+    var powerSourceItem: NSMenuItem!
+    var currentEnergyMode: EnergyMode = .automatic
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let config = loadConfig()
         threshold = config.threshold
         checkInterval = config.checkInterval
         cooldown = config.cooldown
+        currentAlertStyle = AlertStyle(rawValue: config.alertStyle) ?? .classic
+        currentEnergyMode = getCurrentEnergyMode()
 
         // Menu bar icon
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -221,11 +406,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Low Battery Alert", action: nil, keyEquivalent: ""))
+        menu.delegate = self
+
+        // Battery header with level
+        batteryTitleItem = NSMenuItem(title: "Battery", action: nil, keyEquivalent: "")
+        menu.addItem(batteryTitleItem)
+
+        // Power source
+        powerSourceItem = NSMenuItem(title: "Power Source: Battery", action: nil, keyEquivalent: "")
+        powerSourceItem.isEnabled = false
+        menu.addItem(powerSourceItem)
+
         menu.addItem(NSMenuItem.separator())
 
-        // Threshold submenu
-        let thresholdItem = NSMenuItem(title: "Threshold: \(threshold)%", action: nil, keyEquivalent: "")
+        // Energy Mode section
+        let energyHeader = NSMenuItem(title: "Energy Mode", action: nil, keyEquivalent: "")
+        energyHeader.isEnabled = false
+        menu.addItem(energyHeader)
+
+        for mode in [EnergyMode.automatic, .lowPower, .highPower] {
+            let item = NSMenuItem(title: mode.title, action: #selector(setEnergyModeAction(_:)), keyEquivalent: "")
+            item.tag = mode.rawValue
+            item.state = mode == currentEnergyMode ? .on : .off
+            energyModeItems.append(item)
+            menu.addItem(item)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
+        // Alert settings
+        let thresholdItem = NSMenuItem(title: "Alert Threshold: \(threshold)%", action: nil, keyEquivalent: "")
         thresholdMenu = NSMenu()
         for value in [1, 3, 5, 10, 15, 20, 25, 30, 40, 50] {
             let item = NSMenuItem(title: "\(value)%", action: #selector(setThreshold(_:)), keyEquivalent: "")
@@ -236,7 +446,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         thresholdItem.submenu = thresholdMenu
         menu.addItem(thresholdItem)
 
-        // Check interval submenu
         let intervalItem = NSMenuItem(title: "Check every: \(formatInterval(checkInterval))", action: nil, keyEquivalent: "")
         intervalMenu = NSMenu()
         for seconds in [10, 30, 60, 120, 300, 600] {
@@ -248,8 +457,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         intervalItem.submenu = intervalMenu
         menu.addItem(intervalItem)
 
+        // Alert style submenu
+        let styleItem = NSMenuItem(title: "Alert Style: \(currentAlertStyle.title)", action: nil, keyEquivalent: "")
+        alertStyleMenu = NSMenu()
+        for style in AlertStyle.allCases {
+            let item = NSMenuItem(title: style.title, action: #selector(setAlertStyle(_:)), keyEquivalent: "")
+            item.tag = style.rawValue
+            if style == currentAlertStyle { item.state = .on }
+            alertStyleMenu.addItem(item)
+        }
+        styleItem.submenu = alertStyleMenu
+        menu.addItem(styleItem)
+
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Test Alert", action: #selector(testAlert), keyEquivalent: "t"))
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: "Battery Settings...", action: #selector(openBatterySettings), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
         statusItem.menu = menu
@@ -293,20 +516,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func checkBattery() {
-        guard isOnBattery(), let level = getBatteryLevel() else { return }
+        guard let level = getBatteryLevel() else { return }
+
+        let onBattery = isOnBattery()
+        let charging = isCharging()
+        let lowPower = currentEnergyMode == .lowPower
 
         if let button = statusItem.button {
-            button.image = makeMenuBarIcon(batteryLevel: level)
+            button.image = makeMenuBarIcon(batteryLevel: level, charging: charging, lowPowerMode: lowPower)
             button.title = " \(level)%"
         }
 
-        if level <= threshold {
+        // Update menu items
+        batteryTitleItem.title = "Battery \(level)%"
+        powerSourceItem.title = charging ? "Power Source: Power Adapter" : "Power Source: Battery"
+
+        // Only alert when on battery
+        if onBattery && level <= threshold {
             let now = Date()
             if now.timeIntervalSince(lastAlertTime) >= cooldown {
                 lastAlertTime = now
                 alertController.showAlert(batteryLevel: level)
 
-                // Auto-dismiss after 60 seconds
                 DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
                     self?.alertController.dismiss()
                 }
@@ -353,8 +584,39 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         BATTERY_THRESHOLD=\(threshold)
         CHECK_INTERVAL=\(Int(checkInterval))
         COOLDOWN=\(Int(cooldown))
+        ALERT_STYLE=\(currentAlertStyle.rawValue)
         """
         try? config.write(toFile: configDir + "/config.sh", atomically: true, encoding: .utf8)
+    }
+
+    @objc func setAlertStyle(_ sender: NSMenuItem) {
+        guard let style = AlertStyle(rawValue: sender.tag) else { return }
+        currentAlertStyle = style
+        for item in alertStyleMenu.items {
+            item.state = item.tag == style.rawValue ? .on : .off
+        }
+        if let parent = statusItem.menu?.items.first(where: { $0.submenu == alertStyleMenu }) {
+            parent.title = "Alert Style: \(style.title)"
+        }
+        saveConfig()
+    }
+
+    @objc func setEnergyModeAction(_ sender: NSMenuItem) {
+        guard let mode = EnergyMode(rawValue: sender.tag) else { return }
+        currentEnergyMode = mode
+        for item in energyModeItems {
+            item.state = item.tag == mode.rawValue ? .on : .off
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            setEnergyMode(mode)
+            DispatchQueue.main.async { [weak self] in
+                self?.checkBattery()
+            }
+        }
+    }
+
+    @objc func openBatterySettings() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.battery")!)
     }
 
     @objc func testAlert() {
@@ -367,6 +629,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func quit() {
         NSApplication.shared.terminate(nil)
+    }
+}
+
+extension AppDelegate: NSMenuDelegate {
+    func menuWillOpen(_ menu: NSMenu) {
+        // Refresh state every time menu opens
+        currentEnergyMode = getCurrentEnergyMode()
+        for item in energyModeItems {
+            item.state = item.tag == currentEnergyMode.rawValue ? .on : .off
+        }
+        checkBattery()
     }
 }
 
